@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Change, LivePrice, RiskBadge, Sparkline, StanceBadge } from "@/components/desk"
-import { AlertList } from "@/components/price-alerts"
+import { AlertList, EmailAlertsToggle, HoldingAlert } from "@/components/price-alerts"
 import { ProposalCard } from "@/components/proposal-card"
 import { ResearchButton } from "@/components/research-button"
 import { TradeDialog } from "@/components/trade-dialog"
@@ -98,6 +98,65 @@ export default function Today() {
         </section>
       )}
 
+      {pf.positions.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Your holdings</CardTitle>
+            <CardDescription>What you own in the demo account. Set an alert on each one so you hear
+              when it falls past your line, measured from what you paid.</CardDescription>
+            <CardAction>
+              <Button size="sm" variant="outline" render={<Link href="/portfolio" />}>Demo account<ArrowRight /></Button>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="px-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="pl-6">Stock</TableHead>
+                  <TableHead className="text-right">Price</TableHead>
+                  <TableHead className="text-right">Today</TableHead>
+                  <TableHead className="hidden text-right sm:table-cell">Gain / loss</TableHead>
+                  <TableHead>Alert</TableHead>
+                  <TableHead className="pr-6 text-right" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {pf.positions.map((p) => {
+                  const q = live[p.symbol]
+                  const mark = q?.price ?? p.mark ?? p.avg_cost
+                  const pnl = (mark - p.avg_cost) * p.quantity
+                  return (
+                    <TableRow key={p.symbol} className="group">
+                      <TableCell className="pl-6">
+                        <Link href={`/stocks/${p.symbol}`} className="font-semibold hover:text-primary">{p.symbol}</Link>
+                        <div className="text-xs text-muted-foreground tabular">{p.quantity.toLocaleString()} at {price(p.avg_cost)}</div>
+                      </TableCell>
+                      <TableCell className="text-right font-medium"><LivePrice value={mark} /></TableCell>
+                      <TableCell className="text-right"><Change value={q?.change_pct ?? null} /></TableCell>
+                      <TableCell className={`hidden text-right tabular sm:table-cell ${tone(pnl)}`}>
+                        {pnl > 0 ? "+" : ""}{money(pnl)}
+                        <div className="text-xs">{pct(((mark - p.avg_cost) / p.avg_cost) * 100)}</div>
+                      </TableCell>
+                      <TableCell>
+                        <HoldingAlert position={p} livePrice={mark} alerts={data.alerts} />
+                      </TableCell>
+                      <TableCell className="pr-6">
+                        <div className="flex justify-end gap-1.5 opacity-80 transition group-hover:opacity-100">
+                          <TradeDialog symbol={p.symbol} held={p.quantity} cash={pf.cash} defaultSide="sell"
+                            trigger={<Button size="sm" variant="outline">Trade</Button>} />
+                          <Button size="icon-sm" variant="ghost" render={<Link href={`/stocks/${p.symbol}`} />}>
+                            <ArrowRight /></Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+
       <Card>
         <CardHeader>
           <CardTitle>Your watchlist</CardTitle>
@@ -170,7 +229,9 @@ export default function Today() {
         <CardHeader>
           <CardTitle>Price alerts</CardTitle>
           <CardDescription>Each alert tells you once when a stock falls past your line, then waits
-            for it to recover before it can alert again. Set one from any stock&apos;s page.</CardDescription>
+            for it to recover before it can alert again. Set one on any holding above, or from any
+            stock&apos;s page.</CardDescription>
+          <CardAction><EmailAlertsToggle /></CardAction>
         </CardHeader>
         <CardContent><AlertList alerts={data.alerts} showSymbol /></CardContent>
       </Card>

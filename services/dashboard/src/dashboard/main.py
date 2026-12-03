@@ -49,15 +49,29 @@ from redis.asyncio import Redis
 
 from dashboard.auth import (
     ACCESS_S,
+    DEVICE_S,
     EMAIL_RE,
     MIN_PASSWORD,
     REFRESH_S,
+    Account,
+    CodeTooSoon,
     EmailTaken,
     RefreshRaced,
     User,
     UserStore,
+    deliverable,
     issue_access,
+    issue_device,
     read_access,
+    trusted_device,
+)
+from dashboard.mail import (
+    LogMailer,
+    MailError,
+    Outbox,
+    ResendMailer,
+    code_email,
+    password_changed_email,
 )
 
 log = logging.getLogger("dashboard")
@@ -74,7 +88,9 @@ OPERATOR_EMAIL = os.getenv("OPERATOR_EMAIL", "operator@psx-desk.local").lower()
 OPERATOR = "operator"  # the account that existed before sign-up, and its demo money
 SIGNUP_ENABLED = os.getenv("SIGNUP_ENABLED", "1") == "1"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
-ACCESS_COOKIE, REFRESH_COOKIE = "desk_access", "desk_refresh"
+ACCESS_COOKIE, REFRESH_COOKIE, DEVICE_COOKIE = "desk_access", "desk_refresh", "desk_device"
+APP_URL = os.getenv("APP_URL", "http://127.0.0.1:8700")  # links in emails
+MAIL_FROM = os.getenv("MAIL_FROM", "PSX Desk <onboarding@resend.dev>")
 PKT = ZoneInfo("Asia/Karachi")
 INITIAL_CAPITAL = 1_000_000.0
 BROKER_TOOLS = {"get_portfolio", "list_proposals", "get_proposal", "list_fills", "decide",
@@ -345,13 +361,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     limiter.redis = redis
     app.state.users = await UserStore.connect(os.environ["DATABASE_URL"])
     app.state.advisor = AgentDirectory([ADVISOR], timeout_s=180)
+    key = os.getenv("RESEND_API_KEY", "")
+    app.state.mailer = ResendMailer(key, MAIL_FROM) if key else LogMailer()
+    if not key:
+        log.warning("RESEND_API_KEY is not set: emails go to this log, not to inboxes")
+    app.state.outbox = Outbox(app.state.users.pool)
+
+    async def activity(after_id: int | None) -> dict:
+        return await broker("activity", after_id=after_id)
+
     tasks = [asyncio.create_task(bootstrap(app.state.users)),
              asyncio.create_task(hub.quotes_loop()), asyncio.create_task(hub.briefs_loop(redis)),
-             asyncio.create_task(hub.broker_loop()), asyncio.create_task(warm_sparklines())]
+             asyncio.create_task(hub.broker_loop()), asyncio.create_task(warm_sparklines()),
+             asyncio.create_task(app.state.outbox.send_loop(app.state.mailer)),
+             asyncio.create_task(app.state.outbox.alert_loop(activity, APP_URL))]
     yield
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await app.state.mailer.aclose()
     await redis.aclose()
     await app.state.advisor.aclose()
     await app.state.users.close()
@@ -391,13 +419,49 @@ def _ip(request: Request) -> str:
     return request.client.host if request.client else "?"
 
 
-def _signed_in(user: User, refresh: str) -> Response:
+def _signed_in(user: User, refresh: str, device: Account | None = None) -> Response:
     r = JSONResponse(_profile(user))
     r.set_cookie(ACCESS_COOKIE, issue_access(_secret(), user), max_age=ACCESS_S,
                  httponly=True, samesite="strict", secure=COOKIE_SECURE, path="/")
     r.set_cookie(REFRESH_COOKIE, refresh, max_age=REFRESH_S, httponly=True,
                  samesite="strict", secure=COOKIE_SECURE, path="/api/auth")
+    if device is not None:  # this browser passed a code: no sign-in code here for 30 days
+        r.set_cookie(DEVICE_COOKIE, issue_device(_secret(), device), max_age=DEVICE_S,
+                     httponly=True, samesite="strict", secure=COOKIE_SECURE, path="/api/auth")
     return r
+
+
+async def _start(request: Request, user: User, trust_device: bool = False) -> Response:
+    """Open the demo account if needed, then a session."""
+    try:
+        await provision(user.account)
+    except Exception as e:  # noqa: BLE001  healed at the next sign-in
+        log.warning("account setup for %s failed: %s", user.account, e)
+    users: UserStore = request.app.state.users
+    device = await users.account(user_id=user.id) if trust_device else None
+    return _signed_in(user, await users.start_session(
+        user, request.headers.get("user-agent", "")), device)
+
+
+def _waiting_for_code(step: str, email: str) -> JSONResponse:
+    """202: the password was right (or the account was made); a code is in their inbox."""
+    return JSONResponse({"next": step, "email": email}, status_code=202)
+
+
+async def _send_code(request: Request, user: User, purpose: str) -> None:
+    """Email a fresh code. A code sent within the last minute still works, so a second
+    request inside that minute sends nothing."""
+    try:
+        code = await request.app.state.users.issue_code(user.id, purpose, _secret())
+    except CodeTooSoon:
+        return
+    try:
+        await request.app.state.mailer.send(code_email(user.email, user.name, purpose, code))
+    except MailError as e:
+        log.warning("could not send a %s code: %s", _loggable(purpose),
+                    str(e).replace("\r", "").replace("\n", " ")[:300])
+        raise HTTPException(503, "We couldn't send the email just now. "
+                                 "Try again in a minute.") from None
 
 
 def _profile(user: User) -> dict:
@@ -415,20 +479,27 @@ async def signup(body: SignUp, request: Request) -> Response:
         raise HTTPException(422, "That doesn't look like an email address")
     if not name:
         raise HTTPException(422, "Enter your name")
+    if not deliverable(email):
+        raise HTTPException(422, "Use an email address that can receive mail: "
+                                 "we send a code to it to confirm it's yours.")
     if not await limiter.hit(f"signup:{_ip(request)}", 10, 3600):
         raise HTTPException(429, "Too many sign-ups from here. Try again in an hour.")
+    users: UserStore = request.app.state.users
     try:
-        user = await request.app.state.users.create_user(email, name, body.password)
+        user = await users.create_user(email, name, body.password)
     except EmailTaken:
-        raise HTTPException(409, "An account with that email already exists. "
-                                 "Sign in instead.") from None
-    try:
-        await provision(user.account)
-    except Exception as e:  # noqa: BLE001  healed at the next sign-in
-        log.warning("account setup for a new user failed: %s", e)
-    log.info("new user signed up (account %s)", user.account)
-    return _signed_in(user, await request.app.state.users.start_session(
-        user, request.headers.get("user-agent", "")))
+        # The same person again before confirming (the email never came, the tab closed):
+        # with the right password, send a new code. Anyone else is told to sign in.
+        existing = await users.account(email=email)
+        if existing is None or existing.verified or \
+                await users.authenticate(email, body.password) is None:
+            raise HTTPException(409, "An account with that email already exists. Sign in, "
+                                     "or use Forgot password.") from None
+        user = existing.user
+    else:
+        log.info("new user signed up (account %s), confirming their email", user.account)
+    await _send_code(request, user, "verify")
+    return _waiting_for_code("verify", email)
 
 
 @app.post("/api/auth/login")
@@ -439,18 +510,125 @@ async def login(body: Credentials, request: Request) -> Response:
     if not (await limiter.hit(f"login:ip:{_ip(request)}", 30, 900)
             and await limiter.hit(f"login:email:{key}", 10, 900)):
         raise HTTPException(429, "Too many attempts. Wait 15 minutes and try again.")
-    user = await request.app.state.users.authenticate(email, body.password)
+    users: UserStore = request.app.state.users
+    user = await users.authenticate(email, body.password)
     if user is None:
         # The typed email is not logged: it is attacker-controlled text.
         log.warning("failed login from %s", _ip(request))
         await asyncio.sleep(1.0)  # slows guessing
         raise HTTPException(401, "Wrong email or password")
-    try:
-        await provision(user.account)
-    except Exception as e:  # noqa: BLE001
-        log.warning("account check at sign-in failed: %s", e)
-    return _signed_in(user, await request.app.state.users.start_session(
-        user, request.headers.get("user-agent", "")))
+    if deliverable(user.email):  # demo addresses (.local) cannot receive a code
+        acct = await users.account(user_id=user.id)
+        if acct is None:
+            raise HTTPException(401, "Wrong email or password")
+        if not acct.verified:
+            await _send_code(request, user, "verify")
+            return _waiting_for_code("verify", user.email)
+        if not trusted_device(_secret(), request.cookies.get(DEVICE_COOKIE), acct):
+            await _send_code(request, user, "login")
+            return _waiting_for_code("login", user.email)
+    return await _start(request, user)
+
+
+class CodeBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=1, max_length=20)
+    purpose: str = Field(pattern=r"^(verify|login)$")
+
+
+class ResendBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    purpose: str = Field(pattern=r"^(verify|login|reset)$")
+
+
+class ForgotBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    code: str = Field(min_length=1, max_length=20)
+    password: str = Field(min_length=MIN_PASSWORD, max_length=200)
+
+
+WRONG_CODE = "That code is wrong or has expired. Check the latest email, or send a new code."
+
+
+async def _code_tries(request: Request, email: str) -> None:
+    """Besides 5 tries per code: 10 per email and 50 per address per 15 minutes."""
+    key = hashlib.sha256(email.encode()).hexdigest()[:16]
+    if not (await limiter.hit(f"code:ip:{_ip(request)}", 50, 900)
+            and await limiter.hit(f"code:email:{key}", 10, 900)):
+        raise HTTPException(429, "Too many tries. Wait 15 minutes and try again.")
+
+
+@app.post("/api/auth/code")
+async def enter_code(body: CodeBody, request: Request) -> Response:
+    """The code from the email: confirms a new account, or finishes a sign-in on a new
+    device. Either way this browser is trusted from now on."""
+    _csrf(request)
+    email = body.email.strip().lower()
+    await _code_tries(request, email)
+    users: UserStore = request.app.state.users
+    acct = await users.account(email=email)
+    if acct is None or not await users.check_code(acct.user.id, body.purpose, body.code,
+                                                  _secret()):
+        raise HTTPException(400, WRONG_CODE)
+    if body.purpose == "verify":
+        await users.mark_verified(acct.user.id)
+        log.info("email confirmed (account %s)", acct.user.account)
+    return await _start(request, acct.user, trust_device=True)
+
+
+@app.post("/api/auth/code/resend")
+async def resend_code(body: ResendBody, request: Request) -> dict:
+    """A new code, only for a flow already under way (its code still open). The answer
+    is the same whether or not anything was sent, so it reveals no accounts."""
+    _csrf(request)
+    email = body.email.strip().lower()
+    if not await limiter.hit(f"resend:ip:{_ip(request)}", 20, 3600):
+        raise HTTPException(429, "Too many requests. Try again later.")
+    users: UserStore = request.app.state.users
+    acct = await users.account(email=email)
+    if acct and deliverable(email) and await users.has_open_code(acct.user.id, body.purpose):
+        await _send_code(request, acct.user, body.purpose)
+    return {"ok": True}
+
+
+@app.post("/api/auth/forgot")
+async def forgot_password(body: ForgotBody, request: Request) -> dict:
+    """Email a reset code. The same answer for every address: no one learns from this
+    who has an account."""
+    _csrf(request)
+    email = body.email.strip().lower()
+    if not await limiter.hit(f"forgot:ip:{_ip(request)}", 10, 3600):
+        raise HTTPException(429, "Too many requests. Try again in an hour.")
+    acct = await request.app.state.users.account(email=email)
+    if acct and deliverable(email):
+        try:
+            await _send_code(request, acct.user, "reset")
+        except HTTPException:  # a provider failure must look like every other answer
+            log.warning("reset code not sent (provider failure)")
+    return {"ok": True}
+
+
+@app.post("/api/auth/reset")
+async def reset_password(body: ResetBody, request: Request) -> Response:
+    """Reset code + new password: every other session ends, a notice goes to the inbox,
+    and this browser is signed in."""
+    _csrf(request)
+    email = body.email.strip().lower()
+    await _code_tries(request, email)
+    users: UserStore = request.app.state.users
+    acct = await users.account(email=email)
+    if acct is None or not await users.check_code(acct.user.id, "reset", body.code, _secret()):
+        raise HTTPException(400, WRONG_CODE)
+    await users.set_password(acct.user.id, body.password)
+    await request.app.state.outbox.enqueue(
+        None, f"password-changed:{acct.user.id}:{int(time.time())}",
+        password_changed_email(acct.user.email, acct.user.name), acct.user.id)
+    log.info("password reset (account %s); all sessions ended", acct.user.account)
+    return await _start(request, acct.user, trust_device=True)
 
 
 @app.post("/api/auth/refresh")
@@ -482,9 +660,23 @@ async def logout(request: Request) -> Response:
 
 
 @app.get("/api/me")
-async def me(user: Me) -> dict:
+async def me(request: Request, user: Me) -> dict:
+    acct = await request.app.state.users.account(user_id=user.id)
     return {**_profile(user), "watchlist": await watchlist_of(user.account),
-            "market_open": market_open()}
+            "market_open": market_open(),
+            "email_alerts": bool(acct and acct.alert_emails),
+            "email_verified": bool(acct and acct.verified),
+            "email_deliverable": deliverable(user.email)}
+
+
+class NotificationsBody(BaseModel):
+    email_alerts: bool
+
+
+@app.put("/api/me/notifications")
+async def set_notifications(body: NotificationsBody, request: Request, user: Me) -> dict:
+    await request.app.state.users.set_alert_emails(user.id, body.email_alerts)
+    return {"email_alerts": body.email_alerts}
 
 
 # ---------------------------------------------------------------- reads

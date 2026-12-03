@@ -7,6 +7,7 @@ Skipped automatically if Docker is not available.
 import asyncio
 import uuid
 from datetime import datetime, time
+from itertools import pairwise
 
 import pytest
 from contracts import (
@@ -289,6 +290,91 @@ async def test_judge_that_never_verifies_fails_the_run(store):
     run = await run_once(store, FakeDesk(briefs=[bad, bad, bad]))
     assert run["status"] == "failed" and "verification failed 3 times" in run["error"]
     assert await store.pool.fetchval("SELECT event->>'type' FROM outbox") == "brief.failed"
+
+
+# ---------------------------------------------------------------- the LangGraph graph
+
+
+def test_the_workflow_is_a_langgraph_graph_with_the_designed_shape():
+    from orchestrator.workflow import GRAPH
+
+    g = GRAPH.get_graph()
+    edges = {(e.source, e.target, e.conditional) for e in g.edges}
+    for s in SPECIALISTS:  # three parallel branches from the start, joined once
+        assert ("__start__", s, False) in edges and (s, "verify_reports", False) in edges
+    for side in ("bull_case", "bear_case"):  # the debate fans out, then joins
+        assert ("verify_reports", side, True) in edges
+        assert (side, "verify_cases", False) in edges
+    assert ("verification", "judgement", True) in edges  # rejected: back to the judge
+    assert ("verification", "give_up", True) in edges
+    assert {("verify_reports", "park", True), ("verify_cases", "park", True)} <= edges
+    chain = ["announcements", "risk_gate", "remember", "proposal", "__end__"]
+    assert all((a, b, False) in edges for a, b in pairwise(chain))
+    # every durable step of the store is a node of the graph
+    assert set(STEPS) <= set(g.nodes)
+
+
+class SlowDesk(FakeDesk):
+    """Each agent takes 0.3 s and records how many of its kind run at once."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.running = {"analyse": 0, "argue": 0}
+        self.peak = {"analyse": 0, "argue": 0}
+
+    async def _slow(self, kind):
+        self.running[kind] += 1
+        self.peak[kind] = max(self.peak[kind], self.running[kind])
+        await asyncio.sleep(0.3)
+        self.running[kind] -= 1
+
+    async def analyse(self, skill, req):
+        await self._slow("analyse")
+        return await super().analyse(skill, req)
+
+    async def argue(self, side, req):
+        await self._slow("argue")
+        return await super().argue(side, req)
+
+
+async def test_specialists_and_debaters_really_run_in_parallel(store):
+    desk = SlowDesk()
+    t = asyncio.get_running_loop().time()
+    run = await run_once(store, desk)
+    took = asyncio.get_running_loop().time() - t
+    assert run["status"] == "succeeded"
+    assert desk.peak == {"analyse": 3, "argue": 2}
+    assert took < 1.2  # 5 agents x 0.3 s one after another would be 1.5 s
+
+
+async def test_a_worker_that_dies_mid_graph_is_resumed_from_its_checkpoints(store):
+    """Worker 1 hangs right after the debate (its container frozen); its lease runs out.
+    Worker 2 re-runs the graph from the start: every checkpointed node returns its stored
+    result, so no agent is asked twice, and the run finishes from the judge on."""
+    run_id = await new_run(store)
+    hung = asyncio.Event()
+
+    async def freeze_after_debate(step):
+        if step == "bear_case":
+            hung.set()
+            await asyncio.sleep(3600)
+
+    first = FakeDesk()
+    w1 = await store.claim_run("w1", 0.3)
+    task = asyncio.create_task(engine(store, first, chaos=freeze_after_debate).execute(w1))
+    await asyncio.wait_for(hung.wait(), 10)
+    await asyncio.sleep(0.5)  # past the lease; the heartbeat could not renew in time
+
+    second = FakeDesk()
+    w2 = await store.claim_run("w2", 30)
+    assert w2 is not None and w2.id == run_id
+    await engine(store, second).execute(w2)
+    task.cancel()
+    run = await store.get_run(run_id)
+    assert run["status"] == "succeeded"
+    asked_again = set(second.calls) & {*SPECIALISTS, "bull_case", "bear_case"}
+    assert asked_again == set()  # resumed, not redone
+    assert "judgement" in second.calls and "judgement" not in first.calls
 
 
 async def test_memory_outage_does_not_fail_the_brief(store):

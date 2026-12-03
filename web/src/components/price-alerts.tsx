@@ -1,9 +1,9 @@
 "use client"
 
 import { useState } from "react"
-import { BellRing, X } from "lucide-react"
+import { BellPlus, BellRing, Mail, MailX, X } from "lucide-react"
 import { toast } from "sonner"
-import { useSWRConfig } from "swr"
+import useSWR, { useSWRConfig } from "swr"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -105,6 +105,60 @@ export function AlertDialog({ symbol, position, livePrice, trigger }: {
       </DialogContent>
     </Dialog>
   )
+}
+
+type Me = { email: string; email_alerts: boolean; email_deliverable: boolean }
+
+/** Email me when an alert fires: on or off, for all of this user's alerts. */
+export function EmailAlertsToggle() {
+  const { data: me, mutate } = useSWR<Me>("/api/me")
+  const [busy, setBusy] = useState(false)
+  if (!me) return null
+  if (!me.email_deliverable) {
+    return <span className="text-xs text-muted-foreground"
+                 title="This demo address can't receive mail">Email alerts need a real address</span>
+  }
+  const on = me.email_alerts
+
+  async function toggle() {
+    setBusy(true)
+    try {
+      await send("PUT", "/api/me/notifications", { email_alerts: !on })
+      await mutate({ ...me!, email_alerts: !on }, { revalidate: false })
+      toast.success(on ? "Alert emails off" : "Alert emails on", {
+        description: on ? "Alerts still show here in the app."
+                        : `When an alert fires, we'll email ${me!.email}.` })
+    } catch (e) {
+      toast.error("Couldn't change alert emails", { description: (e as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Button size="sm" variant={on ? "secondary" : "outline"} disabled={busy} onClick={toggle}
+            aria-pressed={on} title={on ? `Emailing ${me.email} when an alert fires` : "Alert emails are off"}>
+      {on ? <Mail /> : <MailX />}Email alerts {on ? "on" : "off"}
+    </Button>
+  )
+}
+
+/** The alert control on a holding's row: what is watching it, or a prompt to protect it.
+ *  Either way it opens the alert dialog, measured from the position's average cost. */
+export function HoldingAlert({ position, livePrice, alerts }: {
+  position: Position; livePrice: number | null; alerts: AlertRule[]
+}) {
+  const mine = alerts.filter((a) => a.symbol === position.symbol && a.status === "active")
+  const fired = mine.some((a) => a.state === "triggered")
+  const trigger = mine.length === 0
+    ? <Button size="sm" variant="outline" className="border-dashed text-muted-foreground hover:text-foreground"
+              title={`No alert on ${position.symbol}: you won't hear if it falls`}>
+        <BellPlus />Set alert</Button>
+    : <Button size="sm" variant="ghost" title="Add another alert"
+              className={cn("tabular", fired ? "text-loss hover:text-loss" : "text-foreground")}>
+        <BellRing />{mine.map((a) => a.kind === "pct" ? `−${a.threshold}%` : money(a.threshold)).join(" · ")}
+      </Button>
+  return <AlertDialog symbol={position.symbol} position={position} livePrice={livePrice} trigger={trigger} />
 }
 
 export function describe(kind: "pct" | "pkr", threshold: number) {

@@ -14,7 +14,8 @@ import { ProposalCard } from "@/components/proposal-card"
 import { TradeDialog } from "@/components/trade-dialog"
 import { useLive } from "@/lib/live"
 import { money, num, pct, price, tone, who } from "@/lib/format"
-import type { PortfolioData } from "@/lib/types"
+import { HoldingAlert } from "@/components/price-alerts"
+import type { AlertRule, PortfolioData } from "@/lib/types"
 
 const STATUS: Record<string, string> = {
   filled: "bg-gain/15 text-gain border-gain/25", pending: "bg-primary/15 text-primary border-primary/25",
@@ -23,7 +24,9 @@ const STATUS: Record<string, string> = {
 
 export default function PortfolioPage() {
   const { data } = useSWR<PortfolioData>("/api/portfolio")
+  const { data: alertData } = useSWR<{ alerts: AlertRule[] }>("/api/alerts")
   const { quotes } = useLive()
+  const alerts = alertData?.alerts ?? []
   if (!data) return <div className="grid gap-4"><Skeleton className="h-28" /><Skeleton className="h-80" /></div>
 
   const live = quotes?.quotes ?? {}
@@ -99,7 +102,7 @@ export default function PortfolioPage() {
                 <TableHead className="pl-6">Stock</TableHead><TableHead className="text-right">Shares</TableHead>
                 <TableHead className="text-right">Avg cost</TableHead><TableHead className="text-right">Price</TableHead>
                 <TableHead className="text-right">Value</TableHead><TableHead className="text-right">Gain / loss</TableHead>
-                <TableHead className="pr-6" />
+                <TableHead>Alert</TableHead><TableHead className="pr-6" />
               </TableRow></TableHeader>
               <TableBody>
                 {rows.map((r) => (
@@ -110,6 +113,7 @@ export default function PortfolioPage() {
                     <TableCell className="text-right"><LivePrice value={r.mark} /></TableCell>
                     <TableCell className="text-right tabular">{money(r.value)}</TableCell>
                     <TableCell className={`text-right tabular ${tone(r.pnl)}`}>{r.pnl > 0 ? "+" : ""}{money(r.pnl)}</TableCell>
+                    <TableCell><HoldingAlert position={r} livePrice={r.mark} alerts={alerts} /></TableCell>
                     <TableCell className="pr-6 text-right">
                       <TradeDialog symbol={r.symbol} held={r.quantity} cash={pf.cash} defaultSide="sell"
                                    trigger={<Button size="sm" variant="outline">Trade</Button>} />
@@ -119,7 +123,7 @@ export default function PortfolioPage() {
                 <TableRow className="bg-muted/30">
                   <TableCell className="pl-6 font-medium">Cash</TableCell>
                   <TableCell colSpan={3} /><TableCell className="text-right tabular">{money(pf.cash)}</TableCell>
-                  <TableCell colSpan={2} />
+                  <TableCell colSpan={3} />
                 </TableRow>
               </TableBody>
             </Table>

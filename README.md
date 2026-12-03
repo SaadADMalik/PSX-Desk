@@ -24,7 +24,7 @@ brokerage. Output is research, not licensed financial advice.
 | **Covers the whole market** | All ~750 traded PSX securities, with live prices, day and 1-year change, P/E, dividend yield and traded value. Search any stock by ticker or company name from anywhere (`Ctrl+K`). |
 | **Researches your watchlist daily** | Each user keeps their own watchlist: star any stock to follow it. After the market closes, specialist agents analyse every followed stock from three angles: price trend, valuation and company announcements. A bull and a bear argue the case, and a head-of-research agent writes the brief. Any stock can be researched on demand. |
 | **Shows its reasoning** | Every brief shows the stance and confidence, key points and risks, both sides of the debate, what each analyst found, and how the desk reached its decision. Every number in it has been checked against the data. |
-| **Alerts you when a stock falls** | Set an alert on any stock: a percent fall, or for a stock you hold, rupees lost from your average cost. Give it a number of days, or leave it open until you cancel. It fires once when the price crosses your line, re-arms only after a real recovery, and asks the desk for fresh research on that stock. |
+| **Alerts you when a stock falls** | Set an alert on any stock: a percent fall, or for a stock you hold, rupees lost from your average cost. Give it a number of days, or leave it open until you cancel. It fires once when the price crosses your line, re-arms only after a real recovery, and asks the desk for fresh research on that stock. Stocks you hold get their own alert card on Today and an Alert column on the demo account, and a fired alert can email you. |
 | **Proposes, never acts** | When the desk feels strongly, it proposes a demo trade to everyone who follows or holds the stock, sized for each account's own cash and holdings (the AI decides once per stock; code does the sizing). Nothing executes until you approve it. At approval the broker re-prices the trade and re-checks every limit. |
 | **Advises from official sources** | The advisor reads your account, your watchlist and alerts, the desk's research, live prices and announcements, and searches the web **only** on official sites: PSX, Pakistani regulators (SBP, SECP and others) and the companies' own domains. It cites what it read. |
 | **Keeps a tamper-evident record** | Every proposal, approval and fill goes into a hash-chained audit log that the app verifies continuously. |
@@ -129,12 +129,13 @@ Docker Compose. Every service runs as its own container with its own identity.
 
 ```
 request (scheduler, app or CLI) ─► orchestrator opens a run (lease, checkpoints, outbox)
+   and a worker walks the LangGraph graph below; each node checkpoints its step
   1. technical · fundamentals · news, in parallel (A2A) ── each calls MCP tools;
      every fact is stored in the evidence table, by ID
      └─ verify: every number in every point must exist in its cited evidence
   2. bull case · bear case, in parallel and blind (A2A)  └─ verify the arguments
   3. judge: desk lean (code) + both cases + prior views from memory (pgvector)
-     └─ verify the brief; a rejected brief goes back to the judge once with the reasons
+     └─ verify the brief; a rejected brief goes back to the judge with the reasons (3 drafts at most)
   4. risk gate (code): veto if illiquid; cap confidence for volatility, drawdown, fresh
      announcements, stale data, missing analyses or a one-sided debate
   5. remember the brief (memory)
@@ -174,6 +175,16 @@ never approve or execute anything.
   and the result and its event are committed together (outbox). A crashed worker's
   run resumes from its last checkpoint. A run that keeps failing stops after a fixed
   number of attempts and announces `brief.failed`.
+- **Two layers of orchestration.** The engine owns runs: which worker holds one,
+  leases, fencing tokens, retries. A LangGraph `StateGraph` owns the steps inside a run:
+  analysts and debaters fan out in parallel and join through reducers, and conditional
+  edges route to the judge's redraft loop, `park` or `give_up`. LangGraph's own
+  checkpointer is not used, because it doesn't honour leases; nodes save through the
+  engine instead, so a resumed run re-walks the graph and skips finished steps
+  ([ADR 0013](docs/adr/0013-langgraph-workflow.md)).
+- **Email through an outbox.** Codes and alert emails are written to `outbound_emails`
+  and sent by a relay with backoff and Resend's idempotency key, so a crash or a
+  provider outage doesn't lose an email and a retry doesn't send it twice.
 - **Idempotent everywhere.** Requests carry idempotency keys, and scheduled research
   is keyed by date and symbol. Consumers deduplicate events. Firing twice produces one run.
 - **Graceful data fallback.** If PSX is unreachable, research runs on the last good
@@ -200,6 +211,11 @@ never approve or execute anything.
   refresh token that is stored only as a hash and replaced on every use; if a used one
   comes back, it was copied, and that sign-in is revoked on every device. Sign-up and
   sign-in are rate-limited.
+- **Email codes.** Sign-up confirms the address with a 6-digit code; a new browser
+  needs a sign-in code, and a trusted device is remembered for 30 days until the
+  password changes; a forgotten password is reset with a code. Codes are stored as
+  HMAC hashes, expire in 10 minutes, allow 5 tries, and are limited to one a minute
+  and 5 an hour.
 - **Prompt injection has nowhere to go.** The news agent reads untrusted company text,
   but it can't read prices or reach the broker. The worst a hijacked agent can do is
   add a pending proposal for a human to reject.
@@ -210,7 +226,7 @@ never approve or execute anything.
   append to the tables it owns but not rewrite history.
 - **Hardened web surface.** HTTP-only, SameSite=strict cookies that page scripts can't
   read; a CSRF header on every write; the LLM key held by the gateway alone.
-- **13 security drills** ([`scripts/security_drills.py`](scripts/security_drills.py))
+- **18 security drills** ([`scripts/security_drills.py`](scripts/security_drills.py))
   run against the live stack in CI and check that each forbidden call really is refused.
 
 ## Observability
@@ -228,7 +244,7 @@ Every pull request runs:
 
 | Workflow | Checks |
 |---|---|
-| **ci** | ruff, then 225 Python tests (unit, plus Postgres integration via testcontainers); web eslint, type check and production build |
+| **ci** | ruff, then 287 Python tests (unit, plus Postgres integration via testcontainers); web eslint, type check and production build |
 | **e2e** | Playwright against the built app with recorded API responses (sign-in, search, filters, stock page, advisor streaming, demo account); then the **full stack in Docker** with throwaway secrets, running the security drills and browser smoke tests against the real system |
 | **security** | CodeQL (Python, TypeScript), gitleaks secret scan, dependency review; Dependabot opens grouped update PRs weekly |
 
@@ -250,6 +266,12 @@ Open **http://127.0.0.1:8700** and create an account, or sign in to the operator
 account as `operator@psx-desk.local` (or `OPERATOR_EMAIL`) with `DASHBOARD_PASSWORD`
 from `.env`. Each account starts with Rs 1,000,000 of demo money. Set
 `SIGNUP_ENABLED=0` to close sign-up, and `COOKIE_SECURE=1` when serving over HTTPS.
+
+Email (sign-up and sign-in codes, password resets, alert emails) goes through
+[Resend](https://resend.com): set `Resend_API_KEY` in `.env`. Without it, emails are
+written to the app API's log. The default sender, `onboarding@resend.dev`, only
+delivers to the address your Resend account belongs to; to email anyone else, verify a
+domain in Resend and set `MAIL_FROM`.
 
 From the terminal:
 
@@ -313,7 +335,7 @@ orchestrator, 8300 market-data, 8401–8406 agents, 8500 memory, 8600 broker,
 | Client retry | POST `/v1/briefs` twice with one `Idempotency-Key` | Same `run_id`, marked duplicate |
 | Limiter down | `docker compose stop redis` | Gateway fails closed; no unmetered model calls |
 | Least privilege | Delete from `llm_calls` as the `gateway` role | `permission denied` |
-| Security | `uv run python scripts/security_drills.py` | 13 of 13 refused as expected |
+| Security | `uv run python scripts/security_drills.py` | 18 of 18 refused as expected |
 
 ---
 
@@ -322,8 +344,9 @@ orchestrator, 8300 market-data, 8401–8406 agents, 8500 memory, 8600 broker,
 Each decision has a full record in [`docs/adr/`](docs/adr/); the system is described
 end to end in [`docs/project-overview.md`](docs/project-overview.md).
 
-- **A hand-written agent loop and workflow engine.** Every step, retry and trim is
-  visible, testable and traceable. Guardrails live in the services they protect, not in
+- **A hand-written agent loop and durable engine; LangGraph for the workflow's shape.**
+  Every step, retry and trim is visible, testable and traceable, and the graph itself is
+  asserted in a test. Guardrails live in the services they protect, not in
   the orchestration layer, so the orchestration could be replaced without weakening them.
 - **Rules in code, not prompts.** "Official sources only" holds because the server
   drops everything else. "Don't exceed limits" holds because the broker refuses.
