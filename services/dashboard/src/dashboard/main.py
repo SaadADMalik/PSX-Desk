@@ -458,7 +458,8 @@ async def _send_code(request: Request, user: User, purpose: str) -> None:
     try:
         await request.app.state.mailer.send(code_email(user.email, user.name, purpose, code))
     except MailError as e:
-        log.warning("could not send a %s code: %s", purpose, e)
+        log.warning("could not send a %s code: %s", _loggable(purpose),
+                    str(e).replace("\r", "").replace("\n", " ")[:300])
         raise HTTPException(503, "We couldn't send the email just now. "
                                  "Try again in a minute.") from None
 
