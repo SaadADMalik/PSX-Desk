@@ -3,6 +3,8 @@ account a brief concerns, and the dashboard's human-side security: accounts, JWT
 sessions with rotating refresh tokens, CSRF, and users kept apart."""
 
 import asyncio
+import hashlib
+import re
 
 import asyncpg
 import httpx
@@ -123,16 +125,45 @@ async def _no_sleep(_s):
     return None
 
 
+class FakeMailer:
+    """Collects emails instead of sending them; `fail` makes the provider fail."""
+
+    def __init__(self) -> None:
+        self.sent: list = []
+        self.keys: list = []
+        self.fail: Exception | None = None
+
+    async def send(self, email, idempotency_key=None):
+        if self.fail is not None:
+            raise self.fail
+        self.sent.append(email)
+        self.keys.append(idempotency_key)
+        return f"re_{len(self.sent)}"
+
+    def code(self, to: str | None = None) -> str:
+        """The code in the newest email (to `to`)."""
+        mail = [m for m in self.sent if to is None or m.to == to][-1]
+        return re.search(r"\b(\d{6})\b", mail.text).group(1)
+
+
+MAIL = FakeMailer()
+
+
 @pytest.fixture
-async def dash(monkeypatch, pg_url):
+async def dash(monkeypatch, pg_url, dashboard_url):
+    global MAIL
     monkeypatch.setenv("DASHBOARD_SESSION_SECRET", "s" * 40)
     import dashboard.main as d
     from dashboard.auth import UserStore
+    from dashboard.mail import Outbox
 
     admin = await asyncpg.connect(pg_url)
-    await admin.execute("TRUNCATE users, sessions CASCADE")
-    users = await UserStore.connect(pg_url)
+    await admin.execute("TRUNCATE users, sessions, email_codes, outbound_emails, "
+                        "notifier_cursors CASCADE")
+    users = await UserStore.connect(dashboard_url)  # as the service connects: its grants only
     d.app.state.users = users
+    MAIL = d.app.state.mailer = FakeMailer()
+    d.app.state.outbox = Outbox(users.pool)
     d.limiter.redis, d.limiter.mem = None, {}
     calls = []
 
@@ -158,8 +189,22 @@ def client(d) -> httpx.AsyncClient:
 
 
 async def signup(c, email="a@example.com", name="Ayesha", password=PW):
-    return await c.post("/api/auth/signup", json={"email": email, "name": name,
-                                                  "password": password}, headers=H)
+    """Sign up and enter the emailed code, as a person would: the signed-in response."""
+    r = await c.post("/api/auth/signup", json={"email": email, "name": name,
+                                               "password": password}, headers=H)
+    if r.status_code != 202:
+        return r
+    return await c.post("/api/auth/code", json={"email": email.lower(), "purpose": "verify",
+                                                "code": MAIL.code(email.lower())}, headers=H)
+
+
+async def login(c, email="a@example.com", password=PW):
+    """Sign in, entering the emailed code if this device asks for one."""
+    r = await c.post("/api/auth/login", json={"email": email, "password": password}, headers=H)
+    if r.status_code != 202:
+        return r
+    return await c.post("/api/auth/code", json={"email": email.lower(), "purpose": r.json()["next"],
+                                                "code": MAIL.code(email.lower())}, headers=H)
 
 
 def test_access_tokens_are_signed_and_expire():
@@ -213,7 +258,8 @@ async def test_login_checks_the_password_and_is_rate_limited(dash):
     async with client(d) as c:
         r = await c.post("/api/auth/login", json={"email": "A@Example.com", "password": PW},
                          headers=H)
-        assert r.status_code == 200  # emails are case-insensitive
+        # emails are case-insensitive; the password is right; a new device needs a code
+        assert r.status_code == 202 and r.json() == {"next": "login", "email": "a@example.com"}
         for _ in range(8):
             r = await c.post("/api/auth/login", json={"email": "a@example.com",
                                                       "password": "wrong password"},
@@ -224,7 +270,7 @@ async def test_login_checks_the_password_and_is_rate_limited(dash):
         assert r.status_code == 401  # the same answer for an unknown email
         r = await c.post("/api/auth/login", json={"email": "a@example.com", "password": PW},
                          headers=H)
-        assert r.status_code == 200  # the 10th try on this email
+        assert r.status_code == 202  # the 10th try on this email
         r = await c.post("/api/auth/login", json={"email": "a@example.com", "password": PW},
                          headers=H)
         assert r.status_code == 429  # 10 tries per email per 15 minutes, right or wrong
@@ -276,13 +322,14 @@ async def test_two_users_reach_only_their_own_account(dash):
 
 async def test_the_operator_signs_in_with_the_env_password(dash):
     d, _, _ = dash
-    await d.app.state.users.ensure_operator("op@x.io", "first-password", account="operator")
-    await d.app.state.users.ensure_operator("op@x.io", "rotated-password", account="operator")
+    op = "op@psx-desk.local"  # a demo address: it cannot receive a code, so none is asked
+    await d.app.state.users.ensure_operator(op, "first-password", account="operator")
+    await d.app.state.users.ensure_operator(op, "rotated-password", account="operator")
     async with client(d) as c:
-        r = await c.post("/api/auth/login", json={"email": "op@x.io",
+        r = await c.post("/api/auth/login", json={"email": op,
                                                   "password": "rotated-password"}, headers=H)
         assert r.status_code == 200 and r.json()["account"] == "operator"
-        r = await c.post("/api/auth/login", json={"email": "op@x.io",
+        r = await c.post("/api/auth/login", json={"email": op,
                                                   "password": "first-password"}, headers=H)
         assert r.status_code == 401  # .env is the source of truth
 
@@ -347,3 +394,267 @@ async def test_a_typo_ticker_is_not_researched_and_has_no_stock_page(dash, monke
         held.append({"symbol": "OLDCO", "quantity": 5, "avg_cost": 10.0})
         # held but no longer on the board (delisted): the page still opens
         assert (await c.get("/api/stocks/OLDCO")).status_code == 200
+
+
+# ---------------------------------------------------------------- email: codes, resets, alerts
+
+
+async def test_sign_up_opens_nothing_until_the_emailed_code_is_entered(dash):
+    d, calls, admin = dash
+    async with client(d) as c:
+        r = await c.post("/api/auth/signup", json={"email": "New@Example.com", "name": "Sana",
+                                                   "password": PW}, headers=H)
+        assert r.status_code == 202 and r.json() == {"next": "verify", "email": "new@example.com"}
+        assert not r.cookies and (await c.get("/api/me")).status_code == 401  # not signed in
+        assert not [t for t, _ in calls if t == "open_account"]  # no demo money yet
+        mail = MAIL.sent[-1]
+        code = MAIL.code()
+        assert mail.to == "new@example.com" and mail.subject == f"{code} is your PSX Desk code"
+        # only an HMAC of the code is stored: neither the code nor its plain hash
+        stored = await admin.fetchval("SELECT code_hash FROM email_codes")
+        assert code.encode() not in stored and stored != hashlib.sha256(code.encode()).digest()
+
+        wrong = "000000" if code != "000000" else "111111"
+        body = {"email": "new@example.com", "purpose": "verify"}
+        r = await c.post("/api/auth/code", json={**body, "code": wrong}, headers=H)
+        assert r.status_code == 400 and "wrong or has expired" in r.json()["detail"]
+        r = await c.post("/api/auth/code", json={**body, "code": f"{code[:3]} {code[3:]}"},
+                         headers=H)  # typed with a space, as people do
+        assert r.status_code == 200
+        assert {"desk_access", "desk_refresh", "desk_device"} <= set(r.cookies)
+        assert ("open_account", {"account": r.json()["account"]}) in calls
+        me = (await c.get("/api/me")).json()
+        assert me["email_verified"] and me["email_alerts"] and me["email_deliverable"]
+        r = await c.post("/api/auth/code", json={**body, "code": code}, headers=H)
+        assert r.status_code == 400  # a code works once
+
+
+async def test_a_code_allows_five_tries_expires_and_is_replaced_by_a_newer_one(dash):
+    d, _, admin = dash
+    from dashboard.auth import CodeTooSoon
+
+    users, pep = d.app.state.users, "p" * 40
+    u = await users.create_user("c@example.com", "C", PW)
+    code = await users.issue_code(u.id, "login", pep)
+    for _ in range(5):
+        assert not await users.check_code(u.id, "login", "999999" if code != "999999"
+                                          else "888888", pep)
+    assert not await users.check_code(u.id, "login", code, pep)  # burnt after 5 tries
+    assert not await users.has_open_code(u.id, "login")
+
+    with pytest.raises(CodeTooSoon) as e:  # a minute between codes
+        await users.issue_code(u.id, "login", pep)
+    assert 0 < e.value.wait_s <= 60
+    await admin.execute("UPDATE email_codes SET created_at = created_at - interval '2 minutes'")
+    old = await users.issue_code(u.id, "login", pep)
+    await admin.execute("UPDATE email_codes SET created_at = created_at - interval '2 minutes'")
+    new = await users.issue_code(u.id, "login", pep)
+    assert not await users.check_code(u.id, "login", old, pep) or old == new  # replaced
+    assert not await users.check_code(u.id, "reset", new, pep)  # bound to its purpose
+    await admin.execute("UPDATE email_codes SET expires_at = now() - interval '1 second'")
+    assert not await users.check_code(u.id, "login", new, pep)  # 10 minutes, then gone
+
+    for _ in range(2):  # 5 codes an hour, however they are spaced
+        await admin.execute("UPDATE email_codes SET created_at = created_at - interval '2 minutes'")
+        await users.issue_code(u.id, "login", pep)
+    await admin.execute("UPDATE email_codes SET created_at = created_at - interval '2 minutes'")
+    with pytest.raises(CodeTooSoon):
+        await users.issue_code(u.id, "login", pep)
+
+
+async def test_a_new_device_needs_a_code_once_then_is_trusted(dash):
+    d, _, _ = dash
+    async with client(d) as c:
+        await signup(c)  # this browser passed the sign-up code: trusted
+        r = await c.post("/api/auth/login", json={"email": "a@example.com", "password": PW},
+                         headers=H)
+        assert r.status_code == 200
+    async with client(d) as other:  # another browser
+        sent = len(MAIL.sent)
+        r = await other.post("/api/auth/login", json={"email": "a@example.com",
+                                                      "password": PW}, headers=H)
+        assert r.status_code == 202 and r.json()["next"] == "login" and not r.cookies
+        assert len(MAIL.sent) == sent + 1 and "new device" in MAIL.sent[-1].text
+        assert (await login(other)).status_code == 200
+        r = await other.post("/api/auth/login", json={"email": "a@example.com",
+                                                      "password": PW}, headers=H)
+        assert r.status_code == 200 and len(MAIL.sent) == sent + 1  # no second code
+    async with client(d) as forged:  # a device cookie signed with another key is worthless
+        from dashboard.auth import issue_device
+
+        acct = await d.app.state.users.account(email="a@example.com")
+        forged.cookies.set("desk_device", issue_device("x" * 40, acct), path="/api/auth")
+        r = await forged.post("/api/auth/login", json={"email": "a@example.com",
+                                                       "password": PW}, headers=H)
+        assert r.status_code == 202
+
+
+async def test_a_wrong_password_sends_no_code(dash):
+    d, _, _ = dash
+    async with client(d) as c:
+        await signup(c)
+    sent = len(MAIL.sent)
+    async with client(d) as other:
+        r = await other.post("/api/auth/login", json={"email": "a@example.com",
+                                                      "password": "not the password"}, headers=H)
+        assert r.status_code == 401 and len(MAIL.sent) == sent
+        # and a resend for a flow that never started sends nothing either
+        r = await other.post("/api/auth/code/resend", json={"email": "a@example.com",
+                                                            "purpose": "login"}, headers=H)
+        assert r.status_code == 200 and len(MAIL.sent) == sent
+
+
+async def test_forgot_password_resets_it_and_signs_out_every_device(dash):
+    d, _, admin = dash
+    async with client(d) as a:
+        first = await signup(a)
+        old_refresh = first.cookies["desk_refresh"]
+        old_device = first.cookies["desk_device"]
+
+    async with client(d) as c:
+        sent = len(MAIL.sent)
+        r = await c.post("/api/auth/forgot", json={"email": "nobody@example.com"}, headers=H)
+        assert r.status_code == 200 and len(MAIL.sent) == sent  # same answer, nothing sent
+        r = await c.post("/api/auth/forgot", json={"email": "A@example.com"}, headers=H)
+        assert r.status_code == 200 and len(MAIL.sent) == sent + 1
+        code = MAIL.code()
+        body = {"email": "a@example.com", "password": "a brand new password"}
+        r = await c.post("/api/auth/reset", json={**body, "code": "12345"}, headers=H)
+        assert r.status_code == 400
+        r = await c.post("/api/auth/reset", json={**body, "code": code, "password": "short"},
+                         headers=H)
+        assert r.status_code == 422  # still 10+ characters
+        r = await c.post("/api/auth/reset", json={**body, "code": code}, headers=H)
+        assert r.status_code == 200 and "desk_access" in r.cookies
+
+    async with client(d) as a:  # the old sign-in is over
+        a.cookies.set("desk_refresh", old_refresh, path="/api/auth")
+        assert (await a.post("/api/auth/refresh", headers=H)).status_code == 401
+        a.cookies.set("desk_device", old_device, path="/api/auth")
+        r = await a.post("/api/auth/login", json={"email": "a@example.com", "password": PW},
+                         headers=H)
+        assert r.status_code == 401  # the old password
+        r = await a.post("/api/auth/login", json={"email": "a@example.com",
+                                                  "password": "a brand new password"}, headers=H)
+        assert r.status_code == 202  # and the old trusted device is trusted no more
+    notice = await admin.fetchrow("SELECT to_email, subject, status FROM outbound_emails")
+    assert tuple(notice) == ("a@example.com", "Your PSX Desk password was changed", "pending")
+
+
+async def test_addresses_that_cannot_receive_mail(dash):
+    d, _, _ = dash
+    async with client(d) as c:
+        r = await signup(c, email="someone@desk.local")
+        assert r.status_code == 422 and "receive mail" in r.json()["detail"]
+    # the demo accounts that have one sign in with their password alone
+    await d.app.state.users.create_user("demo@psx-desk.local", "Demo", PW, verified=True)
+    async with client(d) as c:
+        r = await c.post("/api/auth/login", json={"email": "demo@psx-desk.local",
+                                                  "password": PW}, headers=H)
+        assert r.status_code == 200
+        me = (await c.get("/api/me")).json()
+        assert me["email_deliverable"] is False
+
+
+async def test_signing_up_again_before_confirming(dash):
+    d, _, admin = dash
+    async with client(d) as c:
+        body = {"email": "late@example.com", "name": "Late", "password": PW}
+        assert (await c.post("/api/auth/signup", json=body, headers=H)).status_code == 202
+        await admin.execute("UPDATE email_codes SET created_at = created_at - interval '2 minutes'")
+        sent = len(MAIL.sent)
+        # the same person, the email never arrived: a new code
+        assert (await c.post("/api/auth/signup", json=body, headers=H)).status_code == 202
+        assert len(MAIL.sent) == sent + 1
+        # someone else with that address and another password: told it exists, nothing sent
+        r = await c.post("/api/auth/signup", json={**body, "password": "someone else's pw"},
+                         headers=H)
+        assert r.status_code == 409 and len(MAIL.sent) == sent + 1
+
+
+async def test_a_provider_failure_is_shown_not_hidden(dash):
+    d, _, _ = dash
+    from dashboard.mail import MailError
+
+    MAIL.fail = MailError("Resend 503: unavailable")
+    async with client(d) as c:
+        r = await c.post("/api/auth/signup", json={"email": "x@example.com", "name": "X",
+                                                   "password": PW}, headers=H)
+        assert r.status_code == 503 and "couldn't send" in r.json()["detail"]
+        # forgot password answers the same either way (it reveals no accounts)
+        r = await c.post("/api/auth/forgot", json={"email": "x@example.com"}, headers=H)
+        assert r.status_code == 200
+
+
+async def test_alert_emails_toggle(dash):
+    d, _, _ = dash
+    async with client(d) as c:
+        await signup(c)
+        r = await c.put("/api/me/notifications", json={"email_alerts": False}, headers=H)
+        assert r.status_code == 200
+        assert (await c.get("/api/me")).json()["email_alerts"] is False
+        r = await c.put("/api/me/notifications", json={"email_alerts": True})
+        assert r.status_code == 403  # writes need the request header
+
+
+async def test_each_fired_alert_is_emailed_once_to_its_owner(dash):
+    d, _, admin = dash
+    from dashboard.mail import MailError, Outbox
+
+    users, outbox = d.app.state.users, d.app.state.outbox
+    await users.create_user("on@example.com", "Omar", PW, account="u_on", verified=True)
+    off = await users.create_user("off@example.com", "Fiza", PW, account="u_off", verified=True)
+    await users.set_alert_emails(off.id, False)
+    await users.create_user("new@example.com", "Nida", PW, account="u_new")  # unconfirmed
+
+    def fired(i, account, event_id):
+        return {"id": i, "action": "alert.triggered", "account": account,
+                "details": {"account": account, "symbol": "LUCK", "price": 380.5,
+                            "drop_pct": 5.2, "loss_pkr": 1234.0, "event_id": event_id}}
+
+    feed = {None: {"cursor": 10, "items": []},
+            10: {"cursor": 14, "items": [
+                fired(11, "u_on", 7), fired(12, "u_off", 8), fired(13, "u_new", 9),
+                {"id": 14, "action": "order.filled", "account": "u_on", "details": {}}]},
+            14: {"cursor": 14, "items": []}}
+
+    async def activity(after_id):
+        return feed[after_id]
+
+    url = "http://desk.test"
+    assert await outbox.notify_alerts(activity, url) == 0  # first run: start from now
+    assert await outbox.notify_alerts(activity, url) == 1  # only the owner who wants it
+    assert await outbox.notify_alerts(activity, url) == 0  # the cursor moved on
+    assert await admin.fetchval("SELECT position FROM notifier_cursors") == 14
+    # the same event seen again (a replica that read it too) is not queued twice
+    await admin.execute("UPDATE notifier_cursors SET position = 10")
+    assert await outbox.notify_alerts(activity, url) == 0
+
+    row = await admin.fetchrow("SELECT dedupe_key, to_email, subject, body_text FROM "
+                               "outbound_emails")
+    assert row["dedupe_key"] == "alert:7" and row["to_email"] == "on@example.com"
+    assert row["subject"] == "Price alert: LUCK fell 5.2% to Rs 380.50"
+    assert "Rs 1,234.00" in row["body_text"] and f"{url}/stocks/LUCK" in row["body_text"]
+
+    # sending: a provider hiccup is retried later; success is recorded once
+    mailer = FakeMailer()
+    mailer.fail = MailError("Resend 500: boom")
+    assert await outbox.send_due(mailer) == 1
+    r = await admin.fetchrow("SELECT status, attempts, last_error, next_attempt_at > now() AS later "
+                             "FROM outbound_emails")
+    assert (r["status"], r["attempts"], r["later"]) == ("pending", 1, True)
+    assert await outbox.send_due(mailer) == 0  # not due yet
+    await admin.execute("UPDATE outbound_emails SET next_attempt_at = now()")
+    mailer.fail = None
+    assert await outbox.send_due(mailer) == 1
+    assert mailer.keys == ["alert:7"]  # the provider dedupes on the same key
+    r = await admin.fetchrow("SELECT status, provider_id FROM outbound_emails")
+    assert tuple(r) == ("sent", "re_1")
+
+    # a permanent refusal (a bad address) is not retried
+    await outbox.enqueue(None, "x:1", mailer_email := mailer.sent[0])
+    mailer.fail = MailError("Resend 422: invalid to", permanent=True)
+    assert await outbox.send_due(mailer) == 1
+    assert await admin.fetchval("SELECT status FROM outbound_emails WHERE dedupe_key = 'x:1'"
+                                ) == "failed"
+    assert mailer_email.to == "on@example.com" and isinstance(outbox, Outbox)
