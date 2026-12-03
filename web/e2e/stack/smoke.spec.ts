@@ -1,4 +1,20 @@
+import { execFileSync } from "node:child_process"
+
 import { expect, test } from "@playwright/test"
+
+// The latest code emailed to `to`, read from the dashboard's log (LogMailer).
+async function emailedCode(to: string): Promise<string> {
+  const literal = to.replace(/[.+]/g, (c) => `[${c}]`)  // "." and "+" match only themselves
+  const pattern = new RegExp(`To ${literal}: ([0-9]{6}) is your PSX Desk code`, "g")
+  for (let i = 0; i < 20; i++) {
+    const logs = execFileSync("docker", ["compose", "logs", "--no-color", "dashboard"],
+                              { cwd: "..", encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+    const codes = [...logs.matchAll(pattern)].map((m) => m[1])
+    if (codes.length) return codes[codes.length - 1]
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  throw new Error(`no code for ${to} in the dashboard log`)
+}
 
 // Against the real Docker stack: nothing mocked. Nothing here needs an LLM or live
 // PSX prices, so it is stable in CI.
@@ -40,6 +56,10 @@ test("a new user signs up and gets their own demo account", async ({ page }) => 
   await page.getByLabel("Email").fill(email)
   await page.getByLabel("Password").fill("a long test password")
   await page.getByRole("button", { name: "Create account" }).last().click()
+  // Sign-up emails a code. CI has no Resend key, so the email goes to the app API's log.
+  await expect(page.getByLabel("Code")).toBeVisible()
+  await page.getByLabel("Code").fill(await emailedCode(email))
+  await page.getByRole("button", { name: "Confirm and continue" }).click()
   await expect(page).toHaveURL(/\/$/)
   const me = await (await page.request.get("/api/me")).json()
   expect(me.email).toBe(email)
